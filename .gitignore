@@ -1,0 +1,7 @@
+outputs/PAC助手/state/
+**/__pycache__/
+work/
+.DS_Store
+outputs/**/*.app/
+outputs/PAC菜单栏/界面预览.png
+outputs/PAC菜单栏/应用图标.png
