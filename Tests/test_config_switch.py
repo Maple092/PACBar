@@ -15,7 +15,9 @@ with tempfile.TemporaryDirectory() as directory:
     second = Path(directory) / "配置 新 #?.pac"
     first.write_text("function FindProxyForURL(url, host) { return 'DIRECT'; }")
     second.write_text("function FindProxyForURL(url, host) { return 'PROXY 127.0.0.1:7892'; }")
-    process = subprocess.Popen([str(exe), "--server-test", str(first), str(second)], stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    edited = Path(directory) / "edited.pac"
+    edited.write_bytes(second.read_bytes().replace(b":7892", b":10809"))
+    process = subprocess.Popen([str(exe), "--server-test", str(first), str(second), str(edited)], stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
     try:
         observed = set()
         first_url = "http://127.0.0.1:18793/first.pac"
@@ -48,7 +50,21 @@ with tempfile.TemporaryDirectory() as directory:
             raise AssertionError("Unknown PAC should return 404")
         except urllib.error.HTTPError as error:
             assert error.code == 404
-        print("PASS: selected filename route, Unicode/space/reserved characters, HEAD, old route preservation and unknown route 404")
+        deadline = time.monotonic() + 7
+        edited_seen = False
+        while time.monotonic() < deadline:
+            try:
+                with opener.open(second_url, timeout=0.5) as response:
+                    edited_seen |= response.read() == edited.read_bytes()
+            except urllib.error.HTTPError as error:
+                assert error.code == 404 and edited_seen
+                break
+            time.sleep(0.1)
+        else:
+            raise AssertionError("Expected edited content, then removal of its route")
+        with opener.open(first_url, timeout=1) as response:
+            assert response.read() == first.read_bytes()
+        print("PASS: selected filename route, Unicode/space/reserved characters, HEAD, old route preservation unknown route 404, edited content at same URL, and deletion")
     finally:
         process.terminate()
         process.communicate(timeout=3)

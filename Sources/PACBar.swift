@@ -89,6 +89,17 @@ func fetchPAC(url: String = pacURL) -> Data? {
     return result
 }
 
+let defaultCorePort: UInt16 = 7892
+func corePortValue(_ text: String) -> UInt16? {
+    guard let port = UInt16(text.trimmingCharacters(in: .whitespacesAndNewlines)), port != 0, port != 18792 else { return nil }
+    return port
+}
+func bundledPAC(port: UInt16) throws -> Data {
+    let url = Bundle.main.url(forResource: "gpt-v2-http", withExtension: "pac")!
+    let script = try String(contentsOf: url, encoding: .utf8)
+    return Data(script.replacingOccurrences(of: "PROXY 127.0.0.1:7892", with: "PROXY 127.0.0.1:\(port)").utf8)
+}
+
 func validatedPAC(_ data: Data) throws -> Data {
     guard !data.isEmpty, data.count <= 2 * 1024 * 1024, let script = String(data: data, encoding: .utf8) else {
         throw NSError(domain: appID, code: 30, userInfo: [NSLocalizedDescriptionKey: "请选择不超过 2 MB 的 UTF-8 PAC 文件"])
@@ -111,6 +122,7 @@ final class PACServer {
     var state: (Bool, String) -> Void
     init(pac: Data, filename: String = "gpt-v2-http.pac", log: @escaping (String) -> Void, state: @escaping (Bool, String) -> Void) { self.files = ["/" + filename: pac]; self.log = log; self.state = state }
     func updatePAC(_ data: Data, filename: String = "gpt-v2-http.pac") { queue.async { self.files["/" + filename] = data } }
+    func removePAC(filename: String) { queue.async { self.files.removeValue(forKey: "/" + filename) } }
     func start(port: UInt16 = 18792) {
         queue.async { [self] in
             guard self.listener == nil else { return }
@@ -200,6 +212,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     let picker = NSPopUpButton()
     let address = NSTextField(wrappingLabelWithString: "")
     let configPicker = NSPopUpButton()
+    let openConfigButton = NSButton(title: "打开", target: nil, action: nil)
+    let deleteConfigButton = NSButton(title: "删除", target: nil, action: nil)
+    let portButton = NSButton(title: "核心端口…", target: nil, action: nil)
+    var corePort = defaultCorePort
     var configName = ""
     var configNames: [String] = []
     let logs = NSTextView()
@@ -226,7 +242,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.accessory)
         try? FileManager.default.createDirectory(at: dataDir, withIntermediateDirectories: true)
-        pac = (try? Data(contentsOf: Bundle.main.url(forResource: "gpt-v2-http", withExtension: "pac")!)) ?? Data()
+        corePort = corePortValue(UserDefaults.standard.string(forKey: "corePort") ?? "") ?? defaultCorePort
+        pac = (try? bundledPAC(port: corePort)) ?? Data()
         configName = UserDefaults.standard.string(forKey: "configName") ?? ""
         if !configName.isEmpty {
             do { pac = try validatedPAC(Data(contentsOf: configsDir.appendingPathComponent(configName))) }
@@ -250,7 +267,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         makeUI()
         if let existing = try? String(contentsOf: logURL, encoding: .utf8) { entries = Array(existing.components(separatedBy: "\n").filter { !$0.isEmpty }.suffix(300)); logs.string = entries.joined(separator: "\n") }
         server = PACServer(pac: pac, filename: filename, log: { [weak self] line in DispatchQueue.main.async { self?.append(line) } }, state: { [weak self] ready, text in DispatchQueue.main.async { self?.ownReady = ready; if !ready { self?.append(text) }; self?.refresh() } })
-        let bundled = try? Data(contentsOf: Bundle.main.url(forResource: "gpt-v2-http", withExtension: "pac")!)
+        let bundled = try? bundledPAC(port: corePort)
         if let bundled = bundled { server.updatePAC(bundled) }
         for name in configNames {
             if let data = try? Data(contentsOf: configsDir.appendingPathComponent(name)) { server.updatePAC(data, filename: name) }
@@ -270,10 +287,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         NSLayoutConstraint.activate([stack.leadingAnchor.constraint(equalTo: controller.view.leadingAnchor, constant: 20), stack.trailingAnchor.constraint(equalTo: controller.view.trailingAnchor, constant: -20), stack.topAnchor.constraint(equalTo: controller.view.topAnchor, constant: 18), stack.bottomAnchor.constraint(equalTo: controller.view.bottomAnchor, constant: -18)])
         for v in [title, coreLabel, systemLabel] { v.font = .systemFont(ofSize: 13); stack.addArrangedSubview(v); v.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true }
         address.stringValue = "PAC URL：" + pacURL; address.font = .systemFont(ofSize: 13); address.isSelectable = true; stack.addArrangedSubview(address)
-        let serviceRow = NSStackView(views: [label("网络连接"), picker]); serviceRow.spacing = 10; stack.addArrangedSubview(serviceRow)
+        portButton.target = self; portButton.action = #selector(changeCorePort)
+        let serviceRow = NSStackView(views: [label("网络连接"), picker, portButton]); serviceRow.spacing = 10; stack.addArrangedSubview(serviceRow)
         picker.target = self; picker.action = #selector(selectService)
-        let configRow = NSStackView(views: [label("PAC 配置"), configPicker, NSButton(title: "导入…", target: self, action: #selector(importConfig))]); configRow.spacing = 10
-        configPicker.widthAnchor.constraint(equalToConstant: 270).isActive = true
+        openConfigButton.target = self; openConfigButton.action = #selector(openConfig)
+        deleteConfigButton.target = self; deleteConfigButton.action = #selector(deleteConfig)
+        let configRow = NSStackView(views: [label("PAC 配置"), configPicker, NSButton(title: "导入…", target: self, action: #selector(importConfig)), openConfigButton, deleteConfigButton]); configRow.spacing = 10
+        configPicker.widthAnchor.constraint(equalToConstant: 240).isActive = true
         configPicker.target = self; configPicker.action = #selector(selectConfig)
         stack.addArrangedSubview(configRow); reloadConfigs()
         let row = NSStackView(); row.spacing = 8
@@ -310,15 +330,110 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         configPicker.removeAllItems(); configPicker.addItem(withTitle: "gpt-v2-http.pac（默认）")
         configNames.forEach { configPicker.addItem(withTitle: $0) }
         configPicker.selectItem(at: configNames.firstIndex(of: configName).map { $0 + 1 } ?? 0)
+        updateConfigButtons()
+    }
+    func updateConfigButtons() {
+        let editable = !busy && !testing && !configName.isEmpty
+        openConfigButton.isEnabled = editable
+        deleteConfigButton.isEnabled = editable
+        portButton.isEnabled = !busy && !testing
     }
     func activateConfig(_ name: String) throws {
-        let url = name.isEmpty ? Bundle.main.url(forResource: "gpt-v2-http", withExtension: "pac")! : configsDir.appendingPathComponent(name)
-        let data = try validatedPAC(Data(contentsOf: url))
+        let data = try name.isEmpty ? bundledPAC(port: corePort) : Data(contentsOf: configsDir.appendingPathComponent(name))
+        applyConfig(try validatedPAC(data), name: name)
+        append("配置已切换：" + (name.isEmpty ? "gpt-v2-http.pac（默认）" : name))
+        if !ownReady { append("配置将在本应用服务启动后提供；外部服务的内容不会改变") }
+    }
+    func applyConfig(_ data: Data, name: String) {
         pac = data; configName = name
         UserDefaults.standard.set(name, forKey: "configName")
-        server?.updatePAC(data, filename: filename); address.stringValue = "PAC URL：" + pacURL; health = false; testResult.stringValue = ""
-        reloadConfigs(); append("配置已切换：" + (name.isEmpty ? "内置 · GPT HTTP" : name)); refresh()
-        if !ownReady { append("配置将在本应用服务启动后提供；外部服务的内容不会改变") }
+        server?.updatePAC(data, filename: filename)
+        address.stringValue = "PAC URL：" + pacURL; health = false; testResult.stringValue = ""
+        reloadConfigs(); paint(); refresh()
+    }
+    @objc func changeCorePort() {
+        guard !busy, !testing else { return }
+        popover.performClose(nil); NSApp.activate(ignoringOtherApps: true)
+        let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 240, height: 24))
+        field.stringValue = String(corePort)
+        let alert = NSAlert()
+        alert.messageText = "设置代理核心端口"
+        alert.informativeText = "用于检查本机代理核心，并更新默认 PAC。已导入的脚本保持原样。"
+        alert.accessoryView = field
+        alert.addButton(withTitle: "保存"); alert.addButton(withTitle: "取消")
+        alert.window.initialFirstResponder = field
+        while alert.runModal() == .alertFirstButtonReturn {
+            guard let port = corePortValue(field.stringValue) else {
+                alert.informativeText = "请输入 1–65535 的整数；18792 是 PAC 服务端口。"
+                continue
+            }
+            guard port != corePort else { return }
+            do {
+                let data = try bundledPAC(port: port)
+                corePort = port; core = false
+                UserDefaults.standard.set(String(port), forKey: "corePort")
+                if configName.isEmpty { applyConfig(data, name: "") }
+                else {
+                    if filename != "gpt-v2-http.pac" { server?.updatePAC(data) }
+                    paint(); refresh()
+                }
+                append("代理核心端口已设置为 \(port)")
+            } catch { warn("端口保存失败：" + error.localizedDescription) }
+            return
+        }
+    }
+    @objc func openConfig() {
+        guard !configName.isEmpty, !busy, !testing else { return }
+        let name = configName, url = configsDir.appendingPathComponent(name)
+        do {
+            let source = try String(contentsOf: url, encoding: .utf8)
+            popover.performClose(nil); NSApp.activate(ignoringOtherApps: true)
+            let scroll = NSScrollView(frame: NSRect(x: 0, y: 0, width: 640, height: 350))
+            scroll.hasVerticalScroller = true; scroll.borderType = .bezelBorder
+            let editor = NSTextView(frame: scroll.bounds)
+            editor.isRichText = false; editor.isAutomaticQuoteSubstitutionEnabled = false
+            editor.isAutomaticDashSubstitutionEnabled = false; editor.isAutomaticTextReplacementEnabled = false
+            editor.isVerticallyResizable = true; editor.autoresizingMask = [.width]
+            editor.textContainer?.widthTracksTextView = true
+            editor.font = .monospacedSystemFont(ofSize: 13, weight: .regular)
+            editor.string = source; scroll.documentView = editor
+            let alert = NSAlert(); alert.messageText = name
+            alert.informativeText = "保存后立即更新本应用提供的 PAC 脚本。"
+            alert.accessoryView = scroll
+            alert.addButton(withTitle: "保存"); alert.addButton(withTitle: "取消")
+            alert.window.initialFirstResponder = editor
+            while alert.runModal() == .alertFirstButtonReturn {
+                do {
+                    let data = try validatedPAC(Data(editor.string.utf8))
+                    try data.write(to: url, options: .atomic)
+                    applyConfig(data, name: name)
+                    append("配置已保存并重新加载：" + name)
+                    return
+                } catch { alert.informativeText = "未保存：" + error.localizedDescription }
+            }
+        } catch { warn("打开失败：" + error.localizedDescription) }
+    }
+    @objc func deleteConfig() {
+        guard !configName.isEmpty, !busy, !testing else { return }
+        let name = configName, url = pacURL
+        popover.performClose(nil); NSApp.activate(ignoringOtherApps: true)
+        let alert = NSAlert(); alert.alertStyle = .warning
+        alert.messageText = "删除 \(name)？"
+        alert.informativeText = "导入的副本将移到废纸篓，并切换回默认配置。"
+        alert.addButton(withTitle: "取消")
+        alert.addButton(withTitle: "删除")
+        guard alert.runModal() == .alertSecondButtonReturn else { return }
+        guard !services().contains(where: { ours($0.config) && ($0.config["ProxyAutoConfigURLString"] as? String) == url }) else {
+            warn("系统仍在使用此配置。请先启用其他配置或停用系统 PAC，再删除。")
+            return
+        }
+        do {
+            let data = try bundledPAC(port: corePort)
+            try FileManager.default.trashItem(at: configsDir.appendingPathComponent(name), resultingItemURL: nil)
+            server?.removePAC(filename: name)
+            applyConfig(data, name: "")
+            append("已删除配置：" + name)
+        } catch { warn("删除失败：" + error.localizedDescription) }
     }
     @objc func selectConfig() {
         guard !testing, !busy else { reloadConfigs(); return }
@@ -348,22 +463,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     @objc func refreshClicked() { refresh() }
     func refresh() {
         guard !polling else { return }; polling = true
-        let checkedURL = pacURL
+        let checkedURL = pacURL, checkedPort = corePort, checkedData = pac
         DispatchQueue.global(qos: .utility).async {
-            let list = services(); let active = activeID(); let core = portOpen(7892); let actual = fetchPAC(url: checkedURL)
+            let list = services(); let active = activeID(); let core = portOpen(checkedPort); let actual = fetchPAC(url: checkedURL)
             DispatchQueue.main.async {
-                self.polling = false; self.allServices = list; self.core = core; self.health = checkedURL == self.pacURL && actual == self.pac
+                self.polling = false; self.allServices = list; self.core = checkedPort == self.corePort && core; self.health = checkedURL == self.pacURL && actual == self.pac
                 if !list.contains(where: { $0.id == self.selectedID }) { self.selectedID = active ?? list.first(where: { $0.name == "Wi-Fi" })?.id ?? list.first?.id }
                 self.picker.removeAllItems()
                 for s in list { self.picker.addItem(withTitle: s.name + (s.id == active ? "（当前）" : "")); self.picker.lastItem?.representedObject = s.id }
                 if let index = list.firstIndex(where: { $0.id == self.selectedID }) { self.picker.selectItem(at: index) }
                 self.paint()
+                if checkedPort != self.corePort || checkedURL != self.pacURL || checkedData != self.pac { self.refresh() }
             }
         }
     }
     func paint() {
         title.stringValue = "PAC 服务：" + (health ? (ownReady ? "正常运行" : "运行中（外部）") : (ownReady ? "服务自检失败" : "未运行"))
-        coreLabel.stringValue = core ? "代理核心：可连接 · 127.0.0.1:7892" : "代理核心：未启动或不可达 · 127.0.0.1:7892"
+        coreLabel.stringValue = core ? "代理核心：可连接 · 127.0.0.1:\(corePort)" : "代理核心：未启动或不可达 · 127.0.0.1:\(corePort)"
         coreLabel.textColor = core ? .labelColor : .systemOrange
         if let s = selected {
             if correct(s.config, url: pacURL) { if !expected { expected = true; UserDefaults.standard.set(true, forKey: "expectedPAC") }; systemLabel.stringValue = "系统 PAC：已启用 · \(s.name)"; systemLabel.textColor = .systemGreen }
@@ -377,6 +493,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if signature != lastSignature { lastSignature = signature; append(title.stringValue + "；" + systemLabel.stringValue) }
         item.button?.contentTintColor = nil
         configPicker.isEnabled = !busy && !testing
+        updateConfigButtons()
         item.button?.toolTip = title.stringValue + "\n" + systemLabel.stringValue
     }
     @objc func openSafari() {
@@ -523,6 +640,10 @@ if CommandLine.arguments.contains("--self-test") {
     let custom: [String: Any] = ["ProxyAutoConfigEnable": 1, "ProxyAutoConfigURLString": customURL]
     precondition(ours(custom) && correct(custom, url: customURL) && !correct(custom))
     precondition(enableCommands("Wi-Fi", url: customURL).first!.contains(quote(customURL)))
+    precondition(corePortValue(" 10809 ") == 10809)
+    for invalid in ["0", "65536", "-1", "text", "18792"] { precondition(corePortValue(invalid) == nil) }
+    let customPAC = try bundledPAC(port: 10809)
+    precondition(String(decoding: customPAC, as: UTF8.self).contains("PROXY 127.0.0.1:10809"))
     precondition(correct(test)); precondition(!correct(["HTTPEnable": 1]))
     precondition(!correct(["ProxyAutoConfigEnable": 1, "ProxyAutoConfigURLString": "http://elsewhere/pac"]))
     precondition(enableCommands("Wi-Fi'; echo injected").count == 6)
@@ -537,7 +658,13 @@ if let index = CommandLine.arguments.firstIndex(of: "--server-test"), CommandLin
     server.start(port: 18793)
     if CommandLine.arguments.count > index + 2 {
         let replacement = try validatedPAC(Data(contentsOf: URL(fileURLWithPath: CommandLine.arguments[index + 2])))
-        DispatchQueue.main.asyncAfter(deadline: .now() + 2) { server.updatePAC(replacement, filename: URL(fileURLWithPath: CommandLine.arguments[index + 2]).lastPathComponent) }
+        let name = URL(fileURLWithPath: CommandLine.arguments[index + 2]).lastPathComponent
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2) { server.updatePAC(replacement, filename: name) }
+        if CommandLine.arguments.count > index + 3 {
+            let edited = try validatedPAC(Data(contentsOf: URL(fileURLWithPath: CommandLine.arguments[index + 3])))
+            DispatchQueue.main.asyncAfter(deadline: .now() + 4) { server.updatePAC(edited, filename: name) }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 6) { server.removePAC(filename: name) }
+        }
     }
     RunLoop.current.run(); exit(0)
 }
@@ -551,6 +678,11 @@ if let index = CommandLine.arguments.firstIndex(of: "--render-preview"), Command
     preview.systemLabel.textColor = .systemGreen
     preview.notice.stringValue = "关闭面板后应用仍在菜单栏运行；不需要 Python 或终端。"
     preview.picker.addItem(withTitle: "Wi-Fi（当前）")
+    preview.configName = "示例.pac"
+    preview.configPicker.addItem(withTitle: preview.configName)
+    preview.configPicker.selectItem(withTitle: preview.configName)
+    preview.address.stringValue = "PAC URL：" + preview.pacURL
+    preview.updateConfigButtons()
     preview.testResult.stringValue = "链路可用 · HTTP 200"; preview.testResult.textColor = .systemGreen
     preview.logs.string = "[14:30:02] 应用启动；系统代理设置未改变\n[14:30:02] 服务启动：127.0.0.1:18792\n[14:31:18] GET /gpt-v2-http.pac → 200 OK  UA: CFNetwork\n[14:31:24] GET /gpt-v2-http.pac → 200 OK  UA: Mozilla/5.0\n[14:32:01] TLS_ON_HTTP_PORT：收到 HTTPS/TLS 连接；PAC 地址应使用 http://"
     let view = preview.popover.contentViewController!.view
