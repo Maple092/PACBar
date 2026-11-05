@@ -19,6 +19,13 @@ func ours(_ config: [String: Any]) -> Bool {
     return url.scheme == "http" && url.host == "127.0.0.1" && url.port == 18792 && url.path.lowercased().hasSuffix(".pac")
 }
 func correct(_ config: [String: Any], url: String = pacURL) -> Bool { ours(config) && (config["ProxyAutoConfigURLString"] as? String) == url && !["HTTPEnable", "HTTPSEnable", "SOCKSEnable", "ProxyAutoDiscoveryEnable"].contains { isOn(config, $0) } }
+func chainSystemReminder(config: [String: Any]?, selectedURL: String) -> String? {
+    guard let config = config else { return "无法确认当前网络的系统 PAC 设置" }
+    guard isOn(config, "ProxyAutoConfigEnable") else { return "当前网络未启用系统 PAC" }
+    guard (config["ProxyAutoConfigURLString"] as? String) == selectedURL else { return "当前网络启用的 PAC 与所选配置不同" }
+    guard correct(config, url: selectedURL) else { return "所选 PAC 已启用，但当前网络还启用了其他代理设置" }
+    return nil
+}
 func restoreCommands(_ name: String, _ config: [String: Any]) -> [String] {
     let base = "/usr/sbin/networksetup "
     var lines: [String] = []
@@ -297,6 +304,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     let systemLabel = NSTextField(wrappingLabelWithString: "正在读取系统 PAC…")
     let notice = NSTextField(wrappingLabelWithString: "")
     let testResult = NSTextField(wrappingLabelWithString: "")
+    let testReminder = NSTextField(wrappingLabelWithString: "")
     var testing = false
     let picker = NSPopUpButton()
     let address = NSTextField(wrappingLabelWithString: "")
@@ -411,6 +419,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         row2.addArrangedSubview(NSButton(title: "清除日志", target: self, action: #selector(clearLogs)))
         row2.addArrangedSubview(NSButton(title: "退出", target: self, action: #selector(quit))); stack.addArrangedSubview(row2)
         let testRow = NSStackView(views: [NSButton(title: "测试 PAC 链路", target: self, action: #selector(testChain)), NSButton(title: "Safari 验证", target: self, action: #selector(openSafari))]); testRow.spacing = 8; stack.addArrangedSubview(testRow)
+        testReminder.font = .systemFont(ofSize: 13); testReminder.textColor = .systemOrange; testReminder.isHidden = true
+        stack.addArrangedSubview(testReminder); testReminder.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
         testResult.font = .systemFont(ofSize: 13); stack.addArrangedSubview(testResult); testResult.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
         let scroll = NSScrollView(); scroll.hasVerticalScroller = true; scroll.borderType = .bezelBorder
         logs.isEditable = false; logs.isSelectable = true; logs.font = .systemFont(ofSize: 13)
@@ -452,7 +462,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         pac = data; configName = name
         UserDefaults.standard.set(name, forKey: "configName")
         server?.updatePAC(data, filename: filename)
-        address.stringValue = "PAC URL：" + pacURL; pacHealth.invalidate(); testResult.stringValue = ""
+        address.stringValue = "PAC URL：" + pacURL; pacHealth.invalidate(); testResult.stringValue = ""; showTestReminder(nil)
         reloadConfigs(); paint(); refresh()
     }
     @objc func changeCorePort() {
@@ -524,7 +534,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             updates[filename] = pac
         }
         server?.updatePACs(updates)
-        testResult.stringValue = ""
+        testResult.stringValue = ""; showTestReminder(nil)
         append("端口已应用：\(port)，已修改 \(edits.count) 个文件的 \(total) 处 PROXY")
         paint(); refresh()
         let done = NSAlert(); done.messageText = "端口已应用"
@@ -705,12 +715,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             if let error = error { DispatchQueue.main.async { self.append("Safari 打开失败：" + error.localizedDescription) } }
         }
     }
+    func showTestReminder(_ reminder: String?) {
+        testReminder.stringValue = reminder.map { "提醒：" + $0 + "。结果仅针对所选 PAC。" } ?? ""
+        testReminder.isHidden = reminder == nil
+    }
     @objc func testChain() {
         guard !testing, !busy else { return }; testing = true
         testResult.stringValue = "测试中…"; testResult.textColor = .secondaryLabelColor
+        showTestReminder(nil)
         let expectedPAC = pac
         let expectedURL = pacURL
         DispatchQueue.global(qos: .utility).async {
+            let activeConfig = activeID().flatMap { id in services().first(where: { $0.id == id })?.config }
+            let reminder = chainSystemReminder(config: activeConfig, selectedURL: expectedURL)
+            DispatchQueue.main.async {
+                self.showTestReminder(reminder)
+                if reminder != nil { self.append(self.testReminder.stringValue) }
+                else { self.append("链路测试：当前网络的系统 PAC 与所选配置一致") }
+            }
             do {
                 guard let data = fetchPAC(url: expectedURL) else {
                     throw NSError(domain: appID, code: 10, userInfo: [NSLocalizedDescriptionKey: "无法从所选 PAC 地址获取文件"])
@@ -752,8 +774,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                         self.testing = false
                         if let error = error { self.testResult.stringValue = "链路失败：" + error.localizedDescription; self.testResult.textColor = .systemRed }
                         else if let http = response as? HTTPURLResponse {
-                            if (200..<400).contains(http.statusCode) { self.testResult.stringValue = "链路可用 · HTTP \(http.statusCode)"; self.testResult.textColor = .systemGreen }
-                            else { self.testResult.stringValue = "已收到响应 · HTTP \(http.statusCode)"; self.testResult.textColor = .systemOrange }
+                            if (200..<400).contains(http.statusCode) { self.testResult.stringValue = "所选 PAC 代理可达 · HTTP \(http.statusCode)"; self.testResult.textColor = .systemGreen }
+                            else { self.testResult.stringValue = "所选 PAC 代理收到响应 · HTTP \(http.statusCode)"; self.testResult.textColor = .systemOrange }
                         } else { self.testResult.stringValue = "未收到有效 HTTP 响应"; self.testResult.textColor = .systemRed }
                         self.append(self.testResult.stringValue)
                     }
@@ -921,6 +943,12 @@ if CommandLine.arguments.contains("--self-test") {
     for invalid in ["0", "65536", "-1", "text", "18792"] { precondition(corePortValue(invalid) == nil) }
     let customPAC = try bundledPAC(port: 10809)
     precondition(String(decoding: customPAC, as: UTF8.self).contains("PROXY 127.0.0.1:10809"))
+    precondition(chainSystemReminder(config: test, selectedURL: pacURL) == nil)
+    precondition(chainSystemReminder(config: test, selectedURL: customURL) == "当前网络启用的 PAC 与所选配置不同")
+    precondition(chainSystemReminder(config: ["ProxyAutoConfigEnable": 0], selectedURL: pacURL) == "当前网络未启用系统 PAC")
+    precondition(chainSystemReminder(config: nil, selectedURL: pacURL) != nil)
+    var mixed = test; mixed["HTTPEnable"] = 1
+    precondition(chainSystemReminder(config: mixed, selectedURL: pacURL) != nil)
     precondition(correct(test)); precondition(!correct(["HTTPEnable": 1]))
     precondition(!correct(["ProxyAutoConfigEnable": 1, "ProxyAutoConfigURLString": "http://elsewhere/pac"]))
     precondition(enableCommands("Wi-Fi'; echo injected").count == 6)
@@ -960,7 +988,8 @@ if let index = CommandLine.arguments.firstIndex(of: "--render-preview"), Command
     preview.configPicker.selectItem(withTitle: preview.configName)
     preview.address.stringValue = "PAC URL：" + preview.pacURL
     preview.updateConfigButtons()
-    preview.testResult.stringValue = "链路可用 · HTTP 200"; preview.testResult.textColor = .systemGreen
+    preview.showTestReminder("当前网络启用的 PAC 与所选配置不同")
+    preview.testResult.stringValue = "所选 PAC 代理可达 · HTTP 200"; preview.testResult.textColor = .systemGreen
     preview.logs.string = "[14:30:02] 应用启动；系统代理设置未改变\n[14:30:02] 服务启动：127.0.0.1:18792\n[14:31:18] GET /gpt-v2-http.pac → 200 OK  UA: CFNetwork\n[14:31:24] GET /gpt-v2-http.pac → 200 OK  UA: Mozilla/5.0\n[14:32:01] TLS_ON_HTTP_PORT：收到 HTTPS/TLS 连接；PAC 地址应使用 http://"
     let view = preview.popover.contentViewController!.view
     let window = NSWindow(contentRect: view.bounds, styleMask: .borderless, backing: .buffered, defer: false)
