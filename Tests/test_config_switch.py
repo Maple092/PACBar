@@ -62,9 +62,18 @@ with tempfile.TemporaryDirectory() as directory:
             time.sleep(0.1)
         else:
             raise AssertionError("Expected edited content, then removal of its route")
-        with opener.open(first_url, timeout=1) as response:
+        for _ in range(2):
+            request = urllib.request.Request(first_url + "?do-not-log-this=1", headers={"User-Agent": "PACBar-visible-client"})
+            with opener.open(request, timeout=1) as response:
+                assert response.read() == first.read_bytes()
+        request = urllib.request.Request(first_url, headers={"User-Agent": "PACBar-health"})
+        with opener.open(request, timeout=1) as response:
             assert response.read() == first.read_bytes()
         print("PASS: selected filename route, Unicode/space/reserved characters, HEAD, old route preservation unknown route 404, edited content at same URL, and deletion")
     finally:
         process.terminate()
-        process.communicate(timeout=3)
+        output = process.communicate(timeout=3)[0].decode("utf-8")
+    assert output.count("UA: PACBar-visible-client") == 2, output
+    assert "UA: PACBar-health" not in output and "do-not-log-this" not in output, output
+    assert "[请求] GET /first.pac · HTTP 200" in output, output
+    print("PASS: real requests retained, internal probes and query strings omitted")

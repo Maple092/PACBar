@@ -184,14 +184,35 @@ func validatedPAC(_ data: Data) throws -> Data {
     return data
 }
 
+enum LogKind: String {
+    case app = "应用", service = "服务", core = "核心", system = "系统"
+    case config = "配置", request = "请求", test = "测试", notice = "提示", error = "错误"
+}
+func logText(_ text: String) -> String {
+    text.components(separatedBy: .controlCharacters.union(.newlines)).joined(separator: " ")
+}
+struct StateLog {
+    private var values: [String: String] = [:]
+    mutating func changed(_ key: String, to value: String) -> Bool {
+        guard values[key] != value else { return false }
+        values[key] = value
+        return true
+    }
+}
+func systemPACSummary(_ config: [String: Any], selectedURL: String) -> String {
+    guard isOn(config, "ProxyAutoConfigEnable") else { return "未启用" }
+    guard (config["ProxyAutoConfigURLString"] as? String) == selectedURL else { return "使用其他配置" }
+    return correct(config, url: selectedURL) ? "所选配置已启用" : "所选配置已启用 · 其他代理开启"
+}
+
 final class PACServer {
     let queue = DispatchQueue(label: "PACBar.server")
     var listener: NWListener?
     var peers: [UUID: NWConnection] = [:]
     private var files: [String: Data]
-    var log: (String) -> Void
+    var log: (LogKind, String) -> Void
     var state: (Bool, String) -> Void
-    init(pac: Data, filename: String = "gpt-v2-http.pac", log: @escaping (String) -> Void, state: @escaping (Bool, String) -> Void) { self.files = ["/" + filename: pac]; self.log = log; self.state = state }
+    init(pac: Data, filename: String = "gpt-v2-http.pac", log: @escaping (LogKind, String) -> Void, state: @escaping (Bool, String) -> Void) { self.files = ["/" + filename: pac]; self.log = log; self.state = state }
     func updatePAC(_ data: Data, filename: String = "gpt-v2-http.pac") { queue.async { self.files["/" + filename] = data } }
     func updatePACs(_ updates: [String: Data]) {
         queue.async { for (filename, data) in updates { self.files["/" + filename] = data } }
@@ -209,7 +230,7 @@ final class PACServer {
                 listener.stateUpdateHandler = { [weak self, weak listener] value in
                     guard let self = self, self.listener === listener else { return }
                     switch value {
-                    case .ready: self.state(true, "运行中（本应用）"); self.log("服务启动：127.0.0.1:\(port)")
+                    case .ready: self.state(true, "正常运行")
                     case .failed(let error): self.state(false, "端口不可用：\(error.localizedDescription)"); listener?.cancel(); self.listener = nil
                     default: break
                     }
@@ -223,7 +244,7 @@ final class PACServer {
         queue.async {
             self.listener?.cancel(); self.listener = nil
             let peers = self.peers; self.peers.removeAll(); peers.values.forEach { $0.cancel() }
-            self.state(false, "已停止"); self.log("本应用的 PAC 服务已停止")
+            self.state(false, "已停止")
         }
     }
     func accept(_ connection: NWConnection) {
@@ -240,7 +261,7 @@ final class PACServer {
         connection.receive(minimumIncompleteLength: 1, maximumLength: 16384) { [weak self] data, _, complete, error in
             guard let self = self else { return }
             var bytes = buffer; if let data = data { bytes.append(data) }
-            if bytes.first == 0x16 { self.log("TLS_ON_HTTP_PORT：收到 HTTPS/TLS 连接；PAC 地址应使用 http://（来源进程未知）"); connection.cancel(); return }
+            if bytes.first == 0x16 { self.log(.request, "收到 TLS 连接，未处理 · PAC 地址需使用 http://"); connection.cancel(); return }
             if bytes.count > 16384 { connection.cancel(); return }
             if bytes.range(of: Data("\r\n\r\n".utf8)) != nil { self.respond(connection, data: bytes); return }
             if complete || error != nil { connection.cancel(); return }
@@ -264,11 +285,11 @@ final class PACServer {
         var response = Data("HTTP/1.1 \(code)\r\nContent-Type: \(mime)\r\nContent-Length: \(body.count)\r\nCache-Control: no-store, no-cache, must-revalidate\r\nConnection: close\r\n\r\n".utf8)
         if method != "HEAD" { response.append(body) }
         if ua != "PACBar-health" && !isHealth {
-            let safeUA = String(ua.prefix(180)).replacingOccurrences(of: "\n", with: " ")
-            log("\(method) \(isPAC ? path : "其他路径") → \(code)  UA: \(safeUA)")
+            let safeUA = logText(String(ua.prefix(180)))
+            log(.request, "\(method) \(isPAC ? logText(path.removingPercentEncoding ?? path) : "其他路径") · HTTP \(code.prefix(3)) · UA: \(safeUA)")
         }
         connection.send(content: response, completion: .contentProcessed { [weak self] error in
-            if error != nil && ua != "PACBar-health" { self?.log("请求方提前断开连接") }
+            if error != nil && ua != "PACBar-health" { self?.log(.request, "响应未完成 · 请求方已断开") }
             connection.cancel()
         })
     }
@@ -289,9 +310,9 @@ struct PACHealth {
     }
     func status(ownReady: Bool) -> String {
         switch result {
-        case nil: return "正在检查…"
-        case true?: return ownReady ? "正常运行" : "运行中（外部）"
-        case false?: return ownReady ? "服务自检失败" : "未运行"
+        case nil: return "检查中…"
+        case true?: return ownReady ? "正常运行" : "外部服务可用"
+        case false?: return ownReady ? "检查失败" : "不可用"
         }
     }
 }
@@ -324,13 +345,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     var core = false
     var busy = false
     var polling = false
+    var settingsRevision = 0
     var allServices: [Service] = []
     var selectedID: String?
     var expected = false
     var entries: [String] = []
     var timer: Timer?
     var pac = Data()
-    var lastSignature = ""
+    var stateLog = StateLog()
+    var testProfileName = ""
+    var testProxyDescription: String?
     let dataDir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appendingPathComponent("PACBar", isDirectory: true)
     var filename: String { configName.isEmpty ? "gpt-v2-http.pac" : configName }
     var pacURL: String { configURL(filename) }
@@ -368,13 +392,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         item.button?.image = menuIcon
         item.button?.target = self; item.button?.action = #selector(toggle)
         makeUI()
-        if let existing = try? String(contentsOf: logURL, encoding: .utf8) { entries = Array(existing.components(separatedBy: "\n").filter { !$0.isEmpty }.suffix(300)); logs.string = entries.joined(separator: "\n") }
-        server = PACServer(pac: pac, filename: filename, log: { [weak self] line in DispatchQueue.main.async { self?.append(line) } }, state: { [weak self] ready, text in
+        if let existing = try? String(contentsOf: logURL, encoding: .utf8) { entries = Array(existing.components(separatedBy: "\n").filter { !$0.isEmpty }.suffix(500)); logs.string = entries.joined(separator: "\n") }
+        server = PACServer(pac: pac, filename: filename, log: { [weak self] kind, line in DispatchQueue.main.async { self?.append(line, kind: kind) } }, state: { [weak self] ready, text in
             DispatchQueue.main.async {
                 guard let self = self else { return }
                 self.ownReady = ready
                 self.pacHealth.invalidate()
-                if !ready { self.append(text) }
+                if !ready && text != "已停止" { self.append("服务启动失败 · " + text, kind: .error) }
                 self.paint(); self.refresh()
             }
         })
@@ -385,7 +409,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         // Register selected content last (an imported file may have the default filename).
         server.updatePAC(pac, filename: filename)
-        append("应用启动；系统代理设置未改变")
+        append("已启动 · 当前配置：" + filename, kind: .app)
         server.start()
         timer = Timer.scheduledTimer(withTimeInterval: 5, repeats: true) { [weak self] _ in self?.refresh() }
         refresh()
@@ -415,10 +439,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         stack.addArrangedSubview(row)
         let row2 = NSStackView(); row2.spacing = 8
         let undo = NSButton(title: "恢复上次设置", target: self, action: #selector(undoPAC)); undo.bezelStyle = .rounded; buttons.append(undo)
-        row2.addArrangedSubview(undo); row2.addArrangedSubview(NSButton(title: "立即检查", target: self, action: #selector(refreshClicked)))
+        row2.addArrangedSubview(undo); row2.addArrangedSubview(NSButton(title: "刷新状态", target: self, action: #selector(refreshClicked)))
         row2.addArrangedSubview(NSButton(title: "清除日志", target: self, action: #selector(clearLogs)))
         row2.addArrangedSubview(NSButton(title: "退出", target: self, action: #selector(quit))); stack.addArrangedSubview(row2)
-        let testRow = NSStackView(views: [NSButton(title: "测试 PAC 链路", target: self, action: #selector(testChain)), NSButton(title: "Safari 验证", target: self, action: #selector(openSafari))]); testRow.spacing = 8; stack.addArrangedSubview(testRow)
+        let testRow = NSStackView(views: [NSButton(title: "测试 PAC 链路", target: self, action: #selector(testChain)), NSButton(title: "Safari 打开", target: self, action: #selector(openSafari))]); testRow.spacing = 8; stack.addArrangedSubview(testRow)
         testResult.maximumNumberOfLines = 1; testResult.lineBreakMode = .byTruncatingTail
         testResult.font = .systemFont(ofSize: 13); stack.addArrangedSubview(testResult); testResult.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
         let scroll = NSScrollView(); scroll.hasVerticalScroller = true; scroll.borderType = .bezelBorder
@@ -429,9 +453,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         popover.contentViewController = controller; popover.behavior = .transient; popover.contentSize = controller.view.frame.size
     }
     @objc func toggle() { if popover.isShown { popover.performClose(nil) } else { popover.show(relativeTo: item.button!.bounds, of: item.button!, preferredEdge: .minY); NSApp.activate(ignoringOtherApps: true); refresh() } }
-    func append(_ line: String) {
-        let stamp = DateFormatter(); stamp.dateFormat = "HH:mm:ss"
-        entries.append("[\(stamp.string(from: Date()))] \(line)"); if entries.count > 500 { entries.removeFirst(entries.count - 500) }
+    func append(_ line: String, kind: LogKind = .notice) {
+        let stamp = DateFormatter(); stamp.dateFormat = "MM-dd HH:mm:ss"
+        entries.append("[\(stamp.string(from: Date()))] [\(kind.rawValue)] \(logText(line))"); if entries.count > 500 { entries.removeFirst(entries.count - 500) }
         logs.string = entries.joined(separator: "\n"); logs.scrollToEndOfDocument(nil)
         // Persist a bounded local log; never record cookies, authorization or query strings.
         try? entries.joined(separator: "\n").write(to: logURL, atomically: true, encoding: .utf8)
@@ -454,14 +478,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func activateConfig(_ name: String) throws {
         let data = try name.isEmpty ? defaultPAC() : Data(contentsOf: configsDir.appendingPathComponent(name))
         applyConfig(try validatedPAC(data), name: name)
-        append("配置已切换：" + (name.isEmpty ? "gpt-v2-http.pac（默认）" : name))
-        if !ownReady { append("配置将在本应用服务启动后提供；外部服务的内容不会改变") }
+        append("已选用 · " + filename + (ownReady ? "" : " · 启动本应用服务后提供此配置"), kind: .config)
     }
     func applyConfig(_ data: Data, name: String) {
         pac = data; configName = name
         UserDefaults.standard.set(name, forKey: "configName")
         server?.updatePAC(data, filename: filename)
-        address.stringValue = "PAC URL：" + pacURL; pacHealth.invalidate(); testResult.stringValue = ""; showTestReminder(nil)
+        address.stringValue = "PAC URL：" + pacURL; pacHealth.invalidate(); testResult.stringValue = ""; testResult.toolTip = nil; showTestReminder(nil)
         reloadConfigs(); paint(); refresh()
     }
     @objc func changeCorePort() {
@@ -533,8 +556,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             updates[filename] = pac
         }
         server?.updatePACs(updates)
-        testResult.stringValue = ""; showTestReminder(nil)
-        append("端口已应用：\(port)，已修改 \(edits.count) 个文件的 \(total) 处 PROXY")
+        testResult.stringValue = ""; testResult.toolTip = nil; showTestReminder(nil)
+        append("端口已更新 · \(port) · \(edits.count) 个配置，\(total) 处 PROXY", kind: .config)
         paint(); refresh()
         let done = NSAlert(); done.messageText = "端口已应用"
         done.informativeText = "已修改 \(edits.count) 个文件的 \(total) 处 PROXY。"
@@ -553,7 +576,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             editPAC(title: name, source: source) { data in
                 try data.write(to: url, options: .atomic)
                 self.applyConfig(data, name: name)
-                self.append("配置已保存并重新加载：" + self.filename)
+                self.append("已保存 · " + self.filename, kind: .config)
             }
         } catch { warn("打开失败：" + error.localizedDescription) }
     }
@@ -588,7 +611,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 try FileManager.default.createDirectory(at: self.configsDir, withIntermediateDirectories: true)
                 try data.write(to: url, options: .withoutOverwriting)
                 self.applyConfig(data, name: name)
-                self.append("已添加配置：" + name)
+                self.append("已新建并选用 · " + name, kind: .config)
             }
             return
         }
@@ -640,7 +663,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             try FileManager.default.trashItem(at: configsDir.appendingPathComponent(name), resultingItemURL: nil)
             server?.removePAC(filename: name)
             applyConfig(data, name: "")
-            append("已删除配置：" + name)
+            append("已移到废纸篓 · " + name + " · 已选用默认配置", kind: .config)
         } catch { warn("删除失败：" + error.localizedDescription) }
     }
     @objc func selectConfig() {
@@ -659,7 +682,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             try FileManager.default.createDirectory(at: configsDir, withIntermediateDirectories: true)
             // Import a managed copy; reimporting the same filename updates that configuration.
             try data.write(to: configsDir.appendingPathComponent(url.lastPathComponent), options: .atomic)
-            try activateConfig(url.lastPathComponent)
+            applyConfig(data, name: url.lastPathComponent)
+            append("已导入并选用 · " + filename, kind: .config)
         } catch { warn("配置导入失败：" + error.localizedDescription) }
     }
     @objc func clearLogs() {
@@ -670,13 +694,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
     @objc func refreshClicked() { refresh() }
     func refresh() {
-        guard !polling else { return }; polling = true
-        let checkedURL = pacURL, checkedPort = corePort, checkedData = pac, revision = pacHealth.revision
+        guard !polling, !busy else { return }; polling = true
+        let checkedURL = pacURL, checkedPort = corePort, checkedData = pac, revision = pacHealth.revision, checkedSettingsRevision = settingsRevision
         DispatchQueue.global(qos: .utility).async {
             let list = services(); let active = activeID(); let core = portOpen(checkedPort); let actual = fetchPAC(url: checkedURL)
             DispatchQueue.main.async {
                 self.polling = false
-                guard checkedPort == self.corePort,
+                guard !self.busy, checkedSettingsRevision == self.settingsRevision, checkedPort == self.corePort,
                       self.pacHealth.finish(revision: revision, expected: checkedData, received: actual) else {
                     self.refresh()
                     return
@@ -687,24 +711,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 for s in list { self.picker.addItem(withTitle: s.name + (s.id == active ? "（当前）" : "")); self.picker.lastItem?.representedObject = s.id }
                 if let index = list.firstIndex(where: { $0.id == self.selectedID }) { self.picker.selectItem(at: index) }
                 self.paint()
+                self.recordStateChanges()
             }
         }
     }
+    func recordStateChanges() {
+        guard pacHealth.result != nil else { return }
+        if stateLog.changed("service", to: title.stringValue) { append(pacHealth.status(ownReady: ownReady), kind: .service) }
+        if stateLog.changed("core", to: coreLabel.stringValue) { append("127.0.0.1:\(corePort) · " + (core ? "可连接" : "无法连接"), kind: .core) }
+        if stateLog.changed("system", to: systemLabel.stringValue) { append(systemLabel.stringValue.replacingOccurrences(of: "系统 PAC：", with: ""), kind: .system) }
+    }
     func paint() {
         title.stringValue = "PAC 服务：" + pacHealth.status(ownReady: ownReady)
-        coreLabel.stringValue = core ? "代理核心：可连接 · 127.0.0.1:\(corePort)" : "代理核心：未启动或不可达 · 127.0.0.1:\(corePort)"
+        coreLabel.stringValue = core ? "代理核心：可连接 · 127.0.0.1:\(corePort)" : "代理核心：无法连接 · 127.0.0.1:\(corePort)"
         coreLabel.textColor = core ? .systemGreen : .systemOrange
         if let s = selected {
-            if correct(s.config, url: pacURL) { if !expected { expected = true; UserDefaults.standard.set(true, forKey: "expectedPAC") }; systemLabel.stringValue = "系统 PAC：已启用 · \(s.name)"; systemLabel.textColor = .systemGreen }
-            else if ours(s.config) { systemLabel.stringValue = "系统 PAC：使用其他配置 · 请启用当前配置"; systemLabel.textColor = .systemOrange }
-            else if !isOn(s.config, "ProxyAutoConfigEnable") { systemLabel.stringValue = "系统 PAC：未启用 · \(s.name)"; systemLabel.textColor = .secondaryLabelColor }
-            else if expected { systemLabel.stringValue = "系统 PAC：被覆盖或停用"; systemLabel.textColor = .systemOrange }
-            else { systemLabel.stringValue = "系统 PAC：未启用 · \(s.name)"; systemLabel.textColor = .secondaryLabelColor }
-        } else { systemLabel.stringValue = "无法读取网络连接；暂时不能修改系统 PAC" }
+            if correct(s.config, url: pacURL) && !expected { expected = true; UserDefaults.standard.set(true, forKey: "expectedPAC") }
+            systemLabel.stringValue = "系统 PAC：" + systemPACSummary(s.config, selectedURL: pacURL) + " · " + s.name
+            systemLabel.textColor = correct(s.config, url: pacURL) ? .systemGreen : (isOn(s.config, "ProxyAutoConfigEnable") ? .systemOrange : .secondaryLabelColor)
+        } else { systemLabel.stringValue = "系统 PAC：无法读取网络设置"; systemLabel.textColor = .systemOrange }
         notice.stringValue = busy ? "正在等待 macOS 授权或验证设置…" : (!ownReady && health ? "当前复用外部服务；它的请求日志不会出现在这里。停止旧 Python 服务后点“启动服务”，即可使用本应用日志。" : "关闭面板后应用仍在菜单栏运行；不需要 Python 或终端。")
         buttons.forEach { $0.isEnabled = !busy }; picker.isEnabled = !busy
-        let signature = title.stringValue + "；" + systemLabel.stringValue
-        if pacHealth.result != nil && signature != lastSignature { lastSignature = signature; append(signature) }
         item.button?.contentTintColor = nil
         configPicker.isEnabled = !busy && !testing
         updateConfigButtons()
@@ -712,7 +739,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
     @objc func openSafari() {
         NSWorkspace.shared.open([URL(string: "https://chatgpt.com/")!], withApplicationAt: URL(fileURLWithPath: "/Applications/Safari.app"), configuration: NSWorkspace.OpenConfiguration()) { _, error in
-            if let error = error { DispatchQueue.main.async { self.append("Safari 打开失败：" + error.localizedDescription) } }
+            if let error = error { DispatchQueue.main.async { self.append("无法打开 Safari · " + error.localizedDescription, kind: .error) } }
         }
     }
     func showTestReminder(_ reminder: String?) { chainReminder = reminder }
@@ -721,12 +748,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             testResult.stringValue += " · 提醒：" + reminder
         }
         testResult.toolTip = testResult.stringValue
-        append(testResult.stringValue)
+        let route = testProxyDescription.map { " · 代理：" + $0 } ?? ""
+        append(testProfileName + " · " + testResult.stringValue + route, kind: .test)
     }
     @objc func testChain() {
         guard !testing, !busy else { return }; testing = true
         testResult.stringValue = "测试中…"; testResult.textColor = .secondaryLabelColor
-        showTestReminder(nil)
+        showTestReminder(nil); testResult.toolTip = nil
+        testProfileName = filename; testProxyDescription = nil
+        append("开始 · " + testProfileName + " → chatgpt.com", kind: .test)
         let expectedPAC = pac
         let expectedURL = pacURL
         DispatchQueue.global(qos: .utility).async {
@@ -734,7 +764,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             let reminder = chainSystemReminder(config: activeConfig, selectedURL: expectedURL)
             DispatchQueue.main.async {
                 self.showTestReminder(reminder)
-                if reminder == nil { self.append("链路测试：当前网络的系统 PAC 与所选配置一致") }
             }
             do {
                 guard let data = fetchPAC(url: expectedURL) else {
@@ -754,7 +783,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     let route = type == kCFProxyTypeNone as String ? "DIRECT" : (type == kCFProxyTypeSOCKS as String ? "SOCKS" : "其他类型")
                     DispatchQueue.main.async {
                         self.testing = false
-                        self.testResult.stringValue = "PAC 可读取 · ChatGPT：\(route) · 未测试 HTTP 代理"
+                        self.testResult.stringValue = "PAC 已读取 · \(route) · 未测试 HTTP 代理"
                         self.testResult.textColor = .secondaryLabelColor
                         self.finishChainResult()
                     }
@@ -764,7 +793,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                       let port = (proxy[kCFProxyPortNumberKey as String] as? NSNumber)?.intValue, (1...65535).contains(port) else {
                     throw NSError(domain: appID, code: 13, userInfo: [NSLocalizedDescriptionKey: "PAC 已解析，但返回的 HTTP 代理地址或端口无效"])
                 }
-                DispatchQueue.main.async { self.append("链路测试：PAC 已获取并解析 → HTTP \(host):\(port) → chatgpt.com") }
+                DispatchQueue.main.async { self.testProxyDescription = "HTTP \(host):\(port)" }
                 let config = URLSessionConfiguration.ephemeral
                 // Use the route returned by the actual downloaded PAC, with no direct fallback.
                 config.connectionProxyDictionary = ["HTTPEnable": 1, "HTTPProxy": host, "HTTPPort": port, "HTTPSEnable": 1, "HTTPSProxy": host, "HTTPSPort": port, "ProxyAutoConfigEnable": 0, "ProxyAutoDiscoveryEnable": 0]
@@ -775,21 +804,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     session.finishTasksAndInvalidate()
                     DispatchQueue.main.async {
                         self.testing = false
-                        if let error = error { self.testResult.stringValue = "链路失败：" + error.localizedDescription; self.testResult.textColor = .systemRed }
+                        if let error = error { self.testResult.stringValue = "测试失败 · " + error.localizedDescription; self.testResult.textColor = .systemRed }
                         else if let http = response as? HTTPURLResponse {
                             if (200..<400).contains(http.statusCode) { self.testResult.stringValue = "代理可达 · HTTP \(http.statusCode)"; self.testResult.textColor = .systemGreen }
                             else { self.testResult.stringValue = "已收到响应 · HTTP \(http.statusCode)"; self.testResult.textColor = .systemOrange }
-                        } else { self.testResult.stringValue = "未收到有效 HTTP 响应"; self.testResult.textColor = .systemRed }
+                        } else { self.testResult.stringValue = "测试失败 · 无有效 HTTP 响应"; self.testResult.textColor = .systemRed }
                         self.finishChainResult()
                     }
                 }.resume()
             } catch {
-                DispatchQueue.main.async { self.testing = false; self.testResult.stringValue = "测试失败：" + error.localizedDescription; self.testResult.textColor = .systemRed; self.finishChainResult() }
+                DispatchQueue.main.async { self.testing = false; self.testResult.stringValue = "测试失败 · " + error.localizedDescription; self.testResult.textColor = .systemRed; self.finishChainResult() }
             }
         }
     }
     @objc func startService() { server.start(); refresh() }
-    func warn(_ text: String) { let alert = NSAlert(); alert.messageText = "PAC 管理"; alert.informativeText = text; alert.addButton(withTitle: "知道了"); alert.runModal() }
+    func warn(_ text: String) { append(text, kind: .notice); let alert = NSAlert(); alert.messageText = "PAC 管理"; alert.informativeText = text; alert.addButton(withTitle: "知道了"); alert.runModal() }
     func hasOurPAC() -> Bool { services().contains { ours($0.config) } }
     @objc func stopService() {
         if hasOurPAC() { warn("有网络连接仍在使用此 PAC 地址。请先停用系统 PAC 或恢复上次设置，再停止服务，避免后续 PAC 下载失败。"); return }
@@ -806,7 +835,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     enum Operation { case enable, disable, undo }
     func perform(_ operation: Operation) {
         guard !busy, let s = selected else { return }
-        if operation == .enable && correct(s.config, url: pacURL) { append("系统 PAC 已正确配置，无需重复修改"); return }
+        if operation == .enable && correct(s.config, url: pacURL) { refresh(); return }
         if operation == .disable && !ours(s.config) { warn("所选连接没有启用本应用的 PAC，不会停用其他 PAC 配置。"); return }
         let requestedURL = pacURL
         busy = true; paint()
@@ -844,12 +873,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 }
                 if operation != .undo { try backup.write(to: self.backupURL, options: .atomic); try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: self.backupURL.path) }
                 DispatchQueue.main.async {
-                    self.busy = false; self.expected = ours(target); self.selectedID = id
+                    self.busy = false; self.settingsRevision += 1; self.expected = ours(target); self.selectedID = id
                     UserDefaults.standard.set(self.expected, forKey: "expectedPAC"); UserDefaults.standard.set(id, forKey: "serviceID")
-                    self.append(operation == .enable ? "系统 PAC 已启用；请发送新消息验证 GPT" : (operation == .disable ? "系统 PAC 已停用，服务仍在运行" : "已恢复上次代理设置")); self.refresh()
+                    let summary = systemPACSummary(after.config, selectedURL: self.pacURL) + " · " + name
+                    self.append((operation == .undo ? "已恢复 · " : "") + summary, kind: .system)
+                    _ = self.stateLog.changed("system", to: "系统 PAC：" + summary)
+                    self.refresh()
                 }
             } catch {
-                DispatchQueue.main.async { self.busy = false; self.append("操作未完成：\(error.localizedDescription)"); self.paint(); self.warn(error.localizedDescription) }
+                DispatchQueue.main.async { self.busy = false; self.settingsRevision += 1; self.paint(); self.warn("操作未完成 · " + error.localizedDescription); self.refresh() }
             }
         }
     }
@@ -915,6 +947,24 @@ if CommandLine.arguments.contains("--port-edit-test") {
     print("PASS: proxy matching and counts, comments and other directives preserved, save/rollback and stale preview protection")
 }
 if CommandLine.arguments.contains("--port-edit-test") { exit(0) }
+if CommandLine.arguments.contains("--log-test") {
+    var states = StateLog()
+    precondition(states.changed("service", to: "正常运行"))
+    for _ in 0..<10 { precondition(!states.changed("service", to: "正常运行")) }
+    precondition(states.changed("system", to: "未启用"))
+    precondition(!states.changed("service", to: "正常运行"))
+    precondition(states.changed("service", to: "检查失败"))
+    precondition(states.changed("service", to: "正常运行"))
+    precondition(logText("GET /测试\n[伪造]\r\t") == "GET /测试 [伪造]  ")
+    let enabled: [String: Any] = ["ProxyAutoConfigEnable": 1, "ProxyAutoConfigURLString": pacURL]
+    precondition(systemPACSummary(enabled, selectedURL: pacURL) == "所选配置已启用")
+    precondition(systemPACSummary(enabled, selectedURL: configURL("other.pac")) == "使用其他配置")
+    var mixed = enabled; mixed["HTTPEnable"] = 1
+    precondition(systemPACSummary(mixed, selectedURL: pacURL) == "所选配置已启用 · 其他代理开启")
+    precondition(systemPACSummary([:], selectedURL: pacURL) == "未启用")
+    print("PASS: unchanged states suppressed, transitions retained, log lines sanitized, system summaries distinct")
+    exit(0)
+}
 if CommandLine.arguments.contains("--health-test") {
     var state = PACHealth()
     let old = Data("old".utf8), current = Data("current".utf8)
@@ -922,15 +972,15 @@ if CommandLine.arguments.contains("--health-test") {
     precondition(state.finish(revision: previous, expected: old, received: old))
     precondition(state.status(ownReady: true) == "正常运行")
     state.invalidate()
-    precondition(state.status(ownReady: true) == "正在检查…")
+    precondition(state.status(ownReady: true) == "检查中…")
     precondition(!state.finish(revision: previous, expected: old, received: nil))
     precondition(state.result == nil)
     precondition(state.finish(revision: state.revision, expected: current, received: current))
     precondition(state.status(ownReady: true) == "正常运行")
     precondition(state.finish(revision: state.revision, expected: current, received: old))
-    precondition(state.status(ownReady: true) == "服务自检失败")
+    precondition(state.status(ownReady: true) == "检查失败")
     precondition(state.finish(revision: state.revision, expected: current, received: nil))
-    precondition(state.status(ownReady: false) == "未运行")
+    precondition(state.status(ownReady: false) == "不可用")
     print("PASS: pending state, stale probe discarded, successful and genuine failed probes")
     exit(0)
 }
@@ -962,7 +1012,7 @@ if CommandLine.arguments.contains("--self-test") {
 }
 if let index = CommandLine.arguments.firstIndex(of: "--server-test"), CommandLine.arguments.count > index + 1 {
     let pac = try Data(contentsOf: URL(fileURLWithPath: CommandLine.arguments[index + 1]))
-    let server = PACServer(pac: pac, filename: URL(fileURLWithPath: CommandLine.arguments[index + 1]).lastPathComponent, log: { print($0); fflush(stdout) }, state: { ready, message in print("READY=\(ready) \(message)"); fflush(stdout) })
+    let server = PACServer(pac: pac, filename: URL(fileURLWithPath: CommandLine.arguments[index + 1]).lastPathComponent, log: { kind, text in print("[\(kind.rawValue)] \(text)"); fflush(stdout) }, state: { ready, message in print("READY=\(ready) \(message)"); fflush(stdout) })
     server.start(port: 18793)
     if CommandLine.arguments.count > index + 2 {
         let replacement = try validatedPAC(Data(contentsOf: URL(fileURLWithPath: CommandLine.arguments[index + 2])))
@@ -982,7 +1032,7 @@ if let index = CommandLine.arguments.firstIndex(of: "--render-preview"), Command
     preview.title.stringValue = "PAC 服务：正常运行"
     preview.coreLabel.stringValue = "代理核心：可连接 · 127.0.0.1:7892"
     preview.coreLabel.textColor = .systemGreen
-    preview.systemLabel.stringValue = "系统 PAC：已启用 · Wi-Fi"
+    preview.systemLabel.stringValue = "系统 PAC：所选配置已启用 · Wi-Fi"
     preview.systemLabel.textColor = .systemGreen
     preview.notice.stringValue = "关闭面板后应用仍在菜单栏运行；不需要 Python 或终端。"
     preview.picker.addItem(withTitle: "Wi-Fi（当前）")
@@ -991,9 +1041,9 @@ if let index = CommandLine.arguments.firstIndex(of: "--render-preview"), Command
     preview.configPicker.selectItem(withTitle: preview.configName)
     preview.address.stringValue = "PAC URL：" + preview.pacURL
     preview.updateConfigButtons()
-    preview.showTestReminder("系统正使用其他 PAC")
-    preview.testResult.stringValue = "代理可达 · HTTP 200 · 提醒：所选 PAC 未启用"; preview.testResult.textColor = .systemGreen
-    preview.logs.string = "[14:30:02] 应用启动；系统代理设置未改变\n[14:30:02] 服务启动：127.0.0.1:18792\n[14:31:18] GET /gpt-v2-http.pac → 200 OK  UA: CFNetwork\n[14:31:24] GET /gpt-v2-http.pac → 200 OK  UA: Mozilla/5.0\n[14:32:01] TLS_ON_HTTP_PORT：收到 HTTPS/TLS 连接；PAC 地址应使用 http://"
+    preview.showTestReminder(nil)
+    preview.testResult.stringValue = "代理可达 · HTTP 200"; preview.testResult.textColor = .systemGreen
+    preview.logs.string = "[11-05 14:30:02] [应用] 已启动 · 当前配置：示例.pac\n[11-05 14:30:03] [服务] 正常运行\n[11-05 14:30:03] [核心] 127.0.0.1:7892 · 可连接\n[11-05 14:30:03] [系统] 所选配置已启用 · Wi-Fi\n[11-05 14:31:18] [请求] GET /示例.pac · HTTP 200 · UA: CFNetwork\n[11-05 14:32:01] [测试] 开始 · 示例.pac → chatgpt.com\n[11-05 14:32:02] [测试] 示例.pac · 代理可达 · HTTP 200 · 代理：HTTP 127.0.0.1:7892"
     let view = preview.popover.contentViewController!.view
     let window = NSWindow(contentRect: view.bounds, styleMask: .borderless, backing: .buffered, defer: false)
     window.appearance = NSAppearance(named: .aqua)
