@@ -20,10 +20,10 @@ func ours(_ config: [String: Any]) -> Bool {
 }
 func correct(_ config: [String: Any], url: String = pacURL) -> Bool { ours(config) && (config["ProxyAutoConfigURLString"] as? String) == url && !["HTTPEnable", "HTTPSEnable", "SOCKSEnable", "ProxyAutoDiscoveryEnable"].contains { isOn(config, $0) } }
 func chainSystemReminder(config: [String: Any]?, selectedURL: String) -> String? {
-    guard let config = config else { return "无法确认当前网络的系统 PAC 设置" }
-    guard isOn(config, "ProxyAutoConfigEnable") else { return "当前网络未启用系统 PAC" }
-    guard (config["ProxyAutoConfigURLString"] as? String) == selectedURL else { return "当前网络启用的 PAC 与所选配置不同" }
-    guard correct(config, url: selectedURL) else { return "所选 PAC 已启用，但当前网络还启用了其他代理设置" }
+    guard let config = config else { return "系统 PAC 状态未知" }
+    guard isOn(config, "ProxyAutoConfigEnable") else { return "所选 PAC 未启用" }
+    guard (config["ProxyAutoConfigURLString"] as? String) == selectedURL else { return "系统正使用其他 PAC" }
+    guard correct(config, url: selectedURL) else { return "其他代理设置仍开启" }
     return nil
 }
 func restoreCommands(_ name: String, _ config: [String: Any]) -> [String] {
@@ -304,7 +304,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     let systemLabel = NSTextField(wrappingLabelWithString: "正在读取系统 PAC…")
     let notice = NSTextField(wrappingLabelWithString: "")
     let testResult = NSTextField(wrappingLabelWithString: "")
-    let testReminder = NSTextField(wrappingLabelWithString: "")
+    var chainReminder: String?
     var testing = false
     let picker = NSPopUpButton()
     let address = NSTextField(wrappingLabelWithString: "")
@@ -419,8 +419,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         row2.addArrangedSubview(NSButton(title: "清除日志", target: self, action: #selector(clearLogs)))
         row2.addArrangedSubview(NSButton(title: "退出", target: self, action: #selector(quit))); stack.addArrangedSubview(row2)
         let testRow = NSStackView(views: [NSButton(title: "测试 PAC 链路", target: self, action: #selector(testChain)), NSButton(title: "Safari 验证", target: self, action: #selector(openSafari))]); testRow.spacing = 8; stack.addArrangedSubview(testRow)
-        testReminder.font = .systemFont(ofSize: 13); testReminder.textColor = .systemOrange; testReminder.isHidden = true
-        stack.addArrangedSubview(testReminder); testReminder.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
+        testResult.maximumNumberOfLines = 1; testResult.lineBreakMode = .byTruncatingTail
         testResult.font = .systemFont(ofSize: 13); stack.addArrangedSubview(testResult); testResult.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
         let scroll = NSScrollView(); scroll.hasVerticalScroller = true; scroll.borderType = .bezelBorder
         logs.isEditable = false; logs.isSelectable = true; logs.font = .systemFont(ofSize: 13)
@@ -698,6 +697,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if let s = selected {
             if correct(s.config, url: pacURL) { if !expected { expected = true; UserDefaults.standard.set(true, forKey: "expectedPAC") }; systemLabel.stringValue = "系统 PAC：已启用 · \(s.name)"; systemLabel.textColor = .systemGreen }
             else if ours(s.config) { systemLabel.stringValue = "系统 PAC：使用其他配置 · 请启用当前配置"; systemLabel.textColor = .systemOrange }
+            else if !isOn(s.config, "ProxyAutoConfigEnable") { systemLabel.stringValue = "系统 PAC：未启用 · \(s.name)"; systemLabel.textColor = .secondaryLabelColor }
             else if expected { systemLabel.stringValue = "系统 PAC：被覆盖或停用"; systemLabel.textColor = .systemOrange }
             else { systemLabel.stringValue = "系统 PAC：未启用 · \(s.name)"; systemLabel.textColor = .secondaryLabelColor }
         } else { systemLabel.stringValue = "无法读取网络连接；暂时不能修改系统 PAC" }
@@ -715,9 +715,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             if let error = error { DispatchQueue.main.async { self.append("Safari 打开失败：" + error.localizedDescription) } }
         }
     }
-    func showTestReminder(_ reminder: String?) {
-        testReminder.stringValue = reminder.map { "提醒：" + $0 + "。结果仅针对所选 PAC。" } ?? ""
-        testReminder.isHidden = reminder == nil
+    func showTestReminder(_ reminder: String?) { chainReminder = reminder }
+    func finishChainResult() {
+        if let reminder = chainReminder {
+            testResult.stringValue += " · 提醒：" + reminder
+        }
+        testResult.toolTip = testResult.stringValue
+        append(testResult.stringValue)
     }
     @objc func testChain() {
         guard !testing, !busy else { return }; testing = true
@@ -730,8 +734,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             let reminder = chainSystemReminder(config: activeConfig, selectedURL: expectedURL)
             DispatchQueue.main.async {
                 self.showTestReminder(reminder)
-                if reminder != nil { self.append(self.testReminder.stringValue) }
-                else { self.append("链路测试：当前网络的系统 PAC 与所选配置一致") }
+                if reminder == nil { self.append("链路测试：当前网络的系统 PAC 与所选配置一致") }
             }
             do {
                 guard let data = fetchPAC(url: expectedURL) else {
@@ -753,7 +756,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                         self.testing = false
                         self.testResult.stringValue = "PAC 可读取 · ChatGPT：\(route) · 未测试 HTTP 代理"
                         self.testResult.textColor = .secondaryLabelColor
-                        self.append(self.testResult.stringValue)
+                        self.finishChainResult()
                     }
                     return
                 }
@@ -774,14 +777,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                         self.testing = false
                         if let error = error { self.testResult.stringValue = "链路失败：" + error.localizedDescription; self.testResult.textColor = .systemRed }
                         else if let http = response as? HTTPURLResponse {
-                            if (200..<400).contains(http.statusCode) { self.testResult.stringValue = "所选 PAC 代理可达 · HTTP \(http.statusCode)"; self.testResult.textColor = .systemGreen }
-                            else { self.testResult.stringValue = "所选 PAC 代理收到响应 · HTTP \(http.statusCode)"; self.testResult.textColor = .systemOrange }
+                            if (200..<400).contains(http.statusCode) { self.testResult.stringValue = "代理可达 · HTTP \(http.statusCode)"; self.testResult.textColor = .systemGreen }
+                            else { self.testResult.stringValue = "已收到响应 · HTTP \(http.statusCode)"; self.testResult.textColor = .systemOrange }
                         } else { self.testResult.stringValue = "未收到有效 HTTP 响应"; self.testResult.textColor = .systemRed }
-                        self.append(self.testResult.stringValue)
+                        self.finishChainResult()
                     }
                 }.resume()
             } catch {
-                DispatchQueue.main.async { self.testing = false; self.testResult.stringValue = "测试失败：" + error.localizedDescription; self.testResult.textColor = .systemRed; self.append(self.testResult.stringValue) }
+                DispatchQueue.main.async { self.testing = false; self.testResult.stringValue = "测试失败：" + error.localizedDescription; self.testResult.textColor = .systemRed; self.finishChainResult() }
             }
         }
     }
@@ -944,8 +947,8 @@ if CommandLine.arguments.contains("--self-test") {
     let customPAC = try bundledPAC(port: 10809)
     precondition(String(decoding: customPAC, as: UTF8.self).contains("PROXY 127.0.0.1:10809"))
     precondition(chainSystemReminder(config: test, selectedURL: pacURL) == nil)
-    precondition(chainSystemReminder(config: test, selectedURL: customURL) == "当前网络启用的 PAC 与所选配置不同")
-    precondition(chainSystemReminder(config: ["ProxyAutoConfigEnable": 0], selectedURL: pacURL) == "当前网络未启用系统 PAC")
+    precondition(chainSystemReminder(config: test, selectedURL: customURL) == "系统正使用其他 PAC")
+    precondition(chainSystemReminder(config: ["ProxyAutoConfigEnable": 0], selectedURL: pacURL) == "所选 PAC 未启用")
     precondition(chainSystemReminder(config: nil, selectedURL: pacURL) != nil)
     var mixed = test; mixed["HTTPEnable"] = 1
     precondition(chainSystemReminder(config: mixed, selectedURL: pacURL) != nil)
@@ -988,8 +991,8 @@ if let index = CommandLine.arguments.firstIndex(of: "--render-preview"), Command
     preview.configPicker.selectItem(withTitle: preview.configName)
     preview.address.stringValue = "PAC URL：" + preview.pacURL
     preview.updateConfigButtons()
-    preview.showTestReminder("当前网络启用的 PAC 与所选配置不同")
-    preview.testResult.stringValue = "所选 PAC 代理可达 · HTTP 200"; preview.testResult.textColor = .systemGreen
+    preview.showTestReminder("系统正使用其他 PAC")
+    preview.testResult.stringValue = "代理可达 · HTTP 200 · 提醒：所选 PAC 未启用"; preview.testResult.textColor = .systemGreen
     preview.logs.string = "[14:30:02] 应用启动；系统代理设置未改变\n[14:30:02] 服务启动：127.0.0.1:18792\n[14:31:18] GET /gpt-v2-http.pac → 200 OK  UA: CFNetwork\n[14:31:24] GET /gpt-v2-http.pac → 200 OK  UA: Mozilla/5.0\n[14:32:01] TLS_ON_HTTP_PORT：收到 HTTPS/TLS 连接；PAC 地址应使用 http://"
     let view = preview.popover.contentViewController!.view
     let window = NSWindow(contentRect: view.bounds, styleMask: .borderless, backing: .buffered, defer: false)
